@@ -9,6 +9,8 @@ public actor OriginalRenderer {
     private static let soffice: URL? = ["/Applications/LibreOffice.app", NSHomeDirectory() + "/Applications/LibreOffice.app"]
         .map { URL(fileURLWithPath: $0 + "/Contents/MacOS/soffice") }
         .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    /// Conversions use a private clone marked LSUIElement so LibreOffice doesn't bounce in the Dock.
+    private static let backgroundSoffice: URL? = soffice.flatMap(backgroundCopy)
     public static var isAvailable: Bool { soffice != nil }
     public static func canRender(_ url: URL) -> Bool { isAvailable && convertibleExtensions.contains(url.pathExtension.lowercased()) }
 
@@ -132,13 +134,46 @@ public actor OriginalRenderer {
         try manager.createDirectory(at: profile, withIntermediateDirectories: true)
         try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         defer { try? manager.removeItem(at: output) }
-        _ = try DocumentExtractor.runProcess(soffice.path, ["--headless", "--norestore", "--nologo", "--nodefault", "--nolockcheck",
+        _ = try DocumentExtractor.runProcess((backgroundSoffice ?? soffice).path, ["--headless", "--norestore", "--nologo", "--nodefault", "--nolockcheck",
             "-env:UserInstallation=" + profile.absoluteString, "--convert-to", "pdf", "--outdir", output.path, url.path], timeout: 180, quality: quality)
         guard let pdf = try manager.contentsOfDirectory(at: output, includingPropertiesForKeys: nil).first(where: { $0.pathExtension.lowercased() == "pdf" }) else {
             throw Failure.failed
         }
         try? manager.removeItem(at: target)
         try manager.moveItem(at: pdf, to: target)
+    }
+
+    private static func backgroundCopy(of soffice: URL) -> URL? {
+        let manager = FileManager.default
+        let source = soffice.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        guard let info = NSMutableDictionary(contentsOf: source.appendingPathComponent("Contents/Info.plist")),
+              let version = info["CFBundleVersion"] as? String else { return nil }
+        let directory = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("BelgeBul", isDirectory: true)
+        let app = directory.appendingPathComponent("BelgeBul LibreOffice.app", isDirectory: true)
+        let stamp = directory.appendingPathComponent("BelgeBul LibreOffice.kaynak")
+        let executable = app.appendingPathComponent("Contents/MacOS/soffice")
+        let identity = source.path + "|" + version
+        if (try? String(contentsOf: stamp, encoding: .utf8)) == identity, manager.isExecutableFile(atPath: executable.path) { return executable }
+        let temp = directory.appendingPathComponent("LibreOffice-" + UUID().uuidString + ".app", isDirectory: true)
+        defer { try? manager.removeItem(at: temp) }
+        do {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            _ = try DocumentExtractor.runProcess("/bin/cp", ["-cR", source.path, temp.path], timeout: 300, quality: .utility)
+            info["LSUIElement"] = true
+            info["CFBundleIdentifier"] = "com.gurayyilmaz.belgebul.libreoffice"
+            // Without these the clone could become a handler for Office files or show up under "Open With".
+            for key in ["CFBundleDocumentTypes", "CFBundleURLTypes", "UTExportedTypeDeclarations", "UTImportedTypeDeclarations", "NSServices"] {
+                info.removeObject(forKey: key)
+            }
+            try info.write(to: temp.appendingPathComponent("Contents/Info.plist"))
+            _ = try DocumentExtractor.runProcess("/usr/bin/codesign", ["--force", "--sign", "-", temp.path], timeout: 300, quality: .utility)
+            try? manager.removeItem(at: app)
+            try manager.moveItem(at: temp, to: app)
+            try identity.write(to: stamp, atomically: true, encoding: .utf8)
+            return executable
+        } catch {
+            return nil
+        }
     }
 
     private func prune() {
